@@ -1374,7 +1374,7 @@ body {
 
         <div class="sync-pill" id="syncStatus">
           <span class="sync-dot"></span>
-          <span>LocalStorage ready · Cover &amp; data tersimpan otomatis</span>
+          <span>Menghubungkan ke database…</span>
         </div>
       </div>
 
@@ -1548,7 +1548,14 @@ body {
 (() => {
   'use strict';
 
-  const STORAGE_KEY = 'mpolywood_content_planner_v2';
+  // ---------- Supabase (data bersama) ----------
+  // Ganti dua nilai ini kalau kamu pindah proyek Supabase.
+  const SUPABASE_URL = 'https://vagmmtictiwftmlzzxjr.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_UOXw1OjNRTMOG_n6WmIYmA_NhLtVJjx';
+  const TABLE_URL = SUPABASE_URL + '/rest/v1/planner_data';
+  const POLL_MS = 6000;
+  const LEGACY_KEY = 'mpolywood_content_planner_v2'; // data lama di browser (untuk migrasi sekali)
+  const PREFS_KEY = 'mpolywood_view_prefs_v1'; // pilihan tampilan per orang (bulan, channel feed)
 
   const MONTHS = [
     { key: '2026-11', label: 'November 2026', year: 2026, month: 10 },
@@ -1863,40 +1870,229 @@ body {
     dragItemId: null,
   };
 
-  // ---------- Storage ----------
-  function loadState() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.items)) {
-          state.items = parsed.items;
-          if (parsed.month) state.month = parsed.month;
-          if (parsed.feedChannel) state.feedChannel = parsed.feedChannel;
-          return;
-        }
-      }
-    } catch (_) {
-      // Fallback to seed data if storage is corrupted
-    }
-    state.items = createSeedItems();
-    saveState();
+  // ---------- Storage (Supabase) ----------
+  const synced = new Map(); // id -> JSON string seperti yang ada di database
+  const remoteStamp = new Map(); // key -> waktu update (ms) terakhir yang kita ketahui
+  let ready = false; // true setelah data pertama berhasil dimuat
+  let saveTimer = null;
+  let flushing = false;
+  let pollTimer = null;
+
+  function sbHeaders(extra) {
+    return Object.assign({ apikey: SUPABASE_KEY, 'Content-Type': 'application/json' }, extra || {});
   }
 
-  function saveState() {
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          month: state.month,
-          feedChannel: state.feedChannel,
-          items: state.items,
-        })
-      );
-    } catch (err) {
-      showToast('Penyimpanan penuh! Gunakan gambar lebih kecil atau export JSON.');
-      console.error(err);
+  async function sbFetch(url, opts) {
+    const res = await fetch(url, opts);
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error('HTTP ' + res.status + ' ' + txt.slice(0, 200));
     }
+    return res;
+  }
+
+  function setSync(status, text) {
+    const el = document.getElementById('syncStatus');
+    if (!el) return;
+    const dot = el.querySelector('.sync-dot');
+    const label = el.querySelector('span:last-child');
+    const colors = { ok: 'var(--green)', busy: 'var(--amber)', error: 'var(--red)' };
+    if (dot) dot.style.background = colors[status] || colors.ok;
+    if (label) label.textContent = text;
+  }
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p.month) state.month = p.month;
+        if (p.feedChannel) state.feedChannel = p.feedChannel;
+      }
+    } catch (_) {}
+  }
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ month: state.month, feedChannel: state.feedChannel }));
+    } catch (_) {}
+  }
+
+  function readLegacyItems() {
+    try {
+      const raw = localStorage.getItem(LEGACY_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.items) && parsed.items.length) return parsed.items;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function sortItems() {
+    const num = (id) => Number(String(id).replace(/\D/g, '')) || 0;
+    state.items.sort((a, b) => num(a.id) - num(b.id));
+  }
+
+  function isModalOpen() {
+    return !!document.querySelector('.modal-backdrop:not(.hidden)');
+  }
+
+  // Muat semua data dari database. Dipanggil sekali saat halaman dibuka.
+  async function loadState() {
+    setSync('busy', 'Menghubungkan ke database…');
+    try {
+      const res = await sbFetch(TABLE_URL + '?select=key,value,updated_at', { headers: sbHeaders() });
+      const rows = await res.json();
+      const itemRows = rows.filter((r) => r.key.startsWith('item:'));
+      if (itemRows.length > 0) {
+        state.items = itemRows.map((r) => r.value);
+        itemRows.forEach((r) => {
+          synced.set(r.value.id, JSON.stringify(r.value));
+          remoteStamp.set(r.key, Date.parse(r.updated_at));
+        });
+        sortItems();
+        ready = true;
+      } else {
+        // Database masih kosong: pakai data lama di browser ini (kalau ada), kalau tidak pakai data contoh
+        state.items = readLegacyItems() || createSeedItems();
+        ready = true;
+        await flush();
+      }
+      setSync('ok', 'Terhubung · data dipakai bersama semua orang');
+      return true;
+    } catch (err) {
+      console.error(err);
+      setSync('error', 'Gagal terhubung ke database · mencoba lagi…');
+      return false;
+    }
+  }
+
+  // Simpan perubahan (hanya item yang berubah) ke database
+  function saveState() {
+    savePrefs();
+    if (!ready) return;
+    clearTimeout(saveTimer);
+    setSync('busy', 'Menyimpan…');
+    saveTimer = setTimeout(flush, 400);
+  }
+
+  async function flush() {
+    saveTimer = null;
+    if (!ready || flushing) {
+      if (flushing) { clearTimeout(saveTimer); saveTimer = setTimeout(flush, 400); }
+      return;
+    }
+    const upserts = state.items.filter((it) => synced.get(it.id) !== JSON.stringify(it));
+    const currentIds = new Set(state.items.map((it) => it.id));
+    const deletes = [...synced.keys()].filter((id) => !currentIds.has(id));
+    if (!upserts.length && !deletes.length) {
+      setSync('ok', 'Terhubung · data dipakai bersama semua orang');
+      return;
+    }
+    flushing = true;
+    try {
+      const now = new Date().toISOString();
+      for (let i = 0; i < upserts.length; i += 10) {
+        const chunk = upserts.slice(i, i + 10);
+        await sbFetch(TABLE_URL + '?on_conflict=key', {
+          method: 'POST',
+          headers: sbHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+          body: JSON.stringify(chunk.map((it) => ({ key: 'item:' + it.id, value: it, updated_at: now }))),
+        });
+        chunk.forEach((it) => {
+          synced.set(it.id, JSON.stringify(it));
+          remoteStamp.set('item:' + it.id, Date.parse(now));
+        });
+      }
+      for (let i = 0; i < deletes.length; i += 20) {
+        const chunk = deletes.slice(i, i + 20);
+        const list = chunk.map((id) => '"item:' + id + '"').join(',');
+        await sbFetch(TABLE_URL + '?key=in.(' + encodeURIComponent(list) + ')', {
+          method: 'DELETE',
+          headers: sbHeaders({ Prefer: 'return=minimal' }),
+        });
+        chunk.forEach((id) => {
+          synced.delete(id);
+          remoteStamp.delete('item:' + id);
+        });
+      }
+      setSync('ok', 'Tersimpan · data dipakai bersama semua orang');
+    } catch (err) {
+      console.error(err);
+      setSync('error', 'Gagal menyimpan · akan dicoba lagi');
+      showToast('Gagal menyimpan ke database. Cek koneksi internet.');
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(flush, 5000);
+    } finally {
+      flushing = false;
+    }
+  }
+
+  // Ambil perubahan dari orang lain
+  async function poll() {
+    if (document.hidden) return;
+    if (!ready) {
+      const ok = await loadState();
+      if (ok) render();
+      return;
+    }
+    if (flushing || saveTimer) return;
+    try {
+      const res = await sbFetch(TABLE_URL + '?select=key,updated_at', { headers: sbHeaders() });
+      const rows = (await res.json()).filter((r) => r.key.startsWith('item:'));
+      const remoteKeys = new Set(rows.map((r) => r.key));
+      const changedKeys = rows
+        .filter((r) => remoteStamp.get(r.key) !== Date.parse(r.updated_at))
+        .map((r) => r.key);
+      const goneKeys = [...remoteStamp.keys()].filter((k) => !remoteKeys.has(k));
+      let changed = false;
+
+      for (let i = 0; i < changedKeys.length; i += 10) {
+        const chunk = changedKeys.slice(i, i + 10);
+        const list = chunk.map((k) => '"' + k + '"').join(',');
+        const r2 = await sbFetch(TABLE_URL + '?select=key,value,updated_at&key=in.(' + encodeURIComponent(list) + ')', { headers: sbHeaders() });
+        const full = await r2.json();
+        full.forEach((row) => {
+          const id = row.value.id;
+          const idx = state.items.findIndex((it) => it.id === id);
+          const localDirty = idx !== -1 && synced.get(id) !== JSON.stringify(state.items[idx]);
+          remoteStamp.set(row.key, Date.parse(row.updated_at));
+          if (localDirty) return; // jangan timpa editan lokal yang belum tersimpan
+          if (idx === -1) state.items.push(row.value);
+          else state.items[idx] = row.value;
+          synced.set(id, JSON.stringify(row.value));
+          changed = true;
+        });
+      }
+      goneKeys.forEach((k) => {
+        const id = k.slice(5);
+        const idx = state.items.findIndex((it) => it.id === id);
+        remoteStamp.delete(k);
+        if (idx !== -1 && synced.get(id) === JSON.stringify(state.items[idx])) {
+          state.items.splice(idx, 1);
+          changed = true;
+        }
+        synced.delete(id);
+      });
+
+      if (changed) {
+        sortItems();
+        if (!isModalOpen()) render();
+      }
+      setSync('ok', 'Terhubung · data dipakai bersama semua orang');
+    } catch (err) {
+      console.error(err);
+      setSync('error', 'Koneksi terputus · mencoba lagi…');
+    }
+  }
+
+  function startPolling() {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(poll, POLL_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) poll();
+    });
   }
 
   // ---------- Helpers ----------
@@ -1992,7 +2188,7 @@ body {
     showToast._t = setTimeout(() => toast.classList.add('hidden'), 2800);
   }
 
-  /** Compress uploaded image via canvas so localStorage stays lightweight */
+  /** Compress uploaded image via canvas so the shared database stays lightweight */
   function compressImageFile(file) {
     return new Promise((resolve, reject) => {
       if (!file || !file.type.startsWith('image/')) {
@@ -3158,11 +3354,15 @@ body {
   }
 
   // ---------- Init ----------
-  loadState();
+  loadPrefs();
   initControls();
   initContentModal();
   initPreviewModal();
   render();
+  loadState().then((ok) => {
+    render();
+    startPolling();
+  });
 })();
 
 </script>
